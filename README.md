@@ -51,6 +51,9 @@ Collects statistics for one or more Chrome extensions: user count, average ratin
 - Fetches the extension page: `https://chrome.google.com/webstore/detail/<id>`
 - Parses HTML: title (`<title>`), user count (`X users`), rating (`X out of 5`), and review count (`X ratings`).
 - Extension store link: `https://chromewebstore.google.com/detail/<id>`
+- The store randomly serves **two variants of the same page**: one has the `309 users` badge, the other has no user-count text at all (title and rating are present in both). So every extension is fetched **up to 4 times** (300 ms apart) until the count appears; extensions are fetched in parallel to keep the run short.
+- If the count never appears, `users` stays `null`: the report prints `n/a` instead of `0`, such extensions go last and are excluded from the total (`Total users: … (no data for N)`). The stat object also gets an `error` field in that case, so a real failure is never disguised as a legit zero.
+- A real `0 users` is impossible to observe from the page: the store hides the badge for brand-new extensions, so a missing count must be treated as "unknown", not as zero.
 
 ### Report format (Telegram HTML)
 

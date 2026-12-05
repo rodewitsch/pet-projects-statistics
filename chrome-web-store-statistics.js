@@ -17,16 +17,17 @@ async function main(args) {
     }
 
     try {
-        const stats = [];
-        
-        for (const extId of EXTENSION_IDS) {
-            const extStats = await scrapeExtensionStats(extId);
-            if (extStats) {
-                stats.push(extStats);
-            }
-        }
-        
-        stats.sort((a, b) => (b.users || 0) - (a.users || 0));
+        // Запрашиваем расширения параллельно, чтобы не растягивать время работы функции
+        const stats = (await Promise.all(EXTENSION_IDS.map(id => scrapeExtensionStats(id))))
+            .filter(Boolean);
+
+        // Расширения без данных о пользователях — в конце списка
+        stats.sort((a, b) => {
+            if (a.users === null && b.users === null) return 0;
+            if (a.users === null) return 1;
+            if (b.users === null) return -1;
+            return b.users - a.users;
+        });
         
         const message = formatChromeStatsMessage(stats);
         await sendTelegramMessage(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, message);
@@ -56,81 +57,116 @@ async function main(args) {
     }
 }
 
-async function scrapeExtensionStats(extensionId) {
-    try {
-        const oldUrl = `https://chrome.google.com/webstore/detail/${extensionId}`;
-        const response = await fetch(oldUrl, {
-            method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Accept': 'text/html',
-                'Accept-Language': 'en-US,en;q=0.9',
-            }
-        });
+// Chrome Web Store отдаёт одну из двух версий страницы: в одной есть блок
+// "N users", в другой его нет вообще (title и рейтинг есть в обеих).
+// Поэтому делаем несколько попыток, пока не получим количество пользователей.
+const MAX_FETCH_ATTEMPTS = 4;
+const RETRY_DELAY_MS = 300;
 
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-        const html = await response.text();
-        
-        const stats = {
-            id: extensionId,
-            name: extensionId,
-            users: 0,
-            rating: 0,
-            ratingCount: 0,
-            storeUrl: `https://chromewebstore.google.com/detail/${extensionId}`
-        };
-        
-        // Название
-        const titleMatch = html.match(/<title>([^<]*)<\/title>/);
-        if (titleMatch) {
-            let title = titleMatch[1]
-                .replace(/\s*-\s*Chrome Web Store\s*$/, '')
-                .replace(/^Chrome Web Store\s*-\s*/, '')
-                .replace(/&amp;/g, '&')
-                .replace(/&lt;/g, '<')
-                .replace(/&gt;/g, '>')
-                .replace(/&quot;/g, '"')
-                .replace(/&#39;/g, "'")
-                .trim();
-            
-            if (title && title !== 'Chrome Web Store') {
-                stats.name = title;
-            }
+async function fetchExtensionPage(extensionId) {
+    const oldUrl = `https://chrome.google.com/webstore/detail/${extensionId}`;
+    const response = await fetch(oldUrl, {
+        method: 'GET',
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept': 'text/html',
+            'Accept-Language': 'en-US,en;q=0.9',
         }
-        
-        // Пользователи
-        const userMatch = html.match(/>(\d[\d,]*)\+?\s*users?</i) || 
-                         html.match(/(\d[\d,]*)\s*users?</i);
-        if (userMatch) {
-            stats.users = parseInt(userMatch[1].replace(/,/g, ''));
+    });
+
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const html = await response.text();
+
+    const page = {
+        id: extensionId,
+        name: extensionId,
+        users: null,
+        rating: 0,
+        ratingCount: 0,
+    };
+
+    // Название
+    const titleMatch = html.match(/<title>([^<]*)<\/title>/);
+    if (titleMatch) {
+        let title = titleMatch[1]
+            .replace(/\s*-\s*Chrome Web Store\s*$/, '')
+            .replace(/^Chrome Web Store\s*-\s*/, '')
+            .replace(/&amp;/g, '&')
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .trim();
+
+        if (title && title !== 'Chrome Web Store') {
+            page.name = title;
         }
-        
-        // Рейтинг
-        const ratingMatch = html.match(/rating\s+(\d+\.?\d*)\s+out of 5/i);
-        if (ratingMatch) {
-            stats.rating = parseFloat(ratingMatch[1]);
-        }
-        
-        // Количество оценок
-        const countMatch = html.match(/(\d[\d,]*)\s*(?:ratings?|reviews?)/i);
-        if (countMatch) {
-            stats.ratingCount = parseInt(countMatch[1].replace(/,/g, ''));
-        }
-        
-        return stats;
-        
-    } catch (error) {
-        console.error(`Failed: ${extensionId}`, error.message);
-        return {
-            id: extensionId,
-            name: extensionId,
-            users: 0,
-            rating: 0,
-            ratingCount: 0,
-            storeUrl: `https://chromewebstore.google.com/detail/${extensionId}`
-        };
     }
+
+    // Пользователи
+    const userMatch = html.match(/>(\d[\d,]*)\+?\s*users?</i) ||
+                     html.match(/(\d[\d,]*)\s*users?</i);
+    if (userMatch) {
+        page.users = parseInt(userMatch[1].replace(/,/g, ''));
+    }
+
+    // Рейтинг
+    const ratingMatch = html.match(/rating\s+(\d+\.?\d*)\s+out of 5/i);
+    if (ratingMatch) {
+        page.rating = parseFloat(ratingMatch[1]);
+    }
+
+    // Количество оценок
+    const countMatch = html.match(/(\d[\d,]*)\s*(?:ratings?|reviews?)/i);
+    if (countMatch) {
+        page.ratingCount = parseInt(countMatch[1].replace(/,/g, ''));
+    }
+
+    return page;
+}
+
+async function scrapeExtensionStats(extensionId) {
+    const stats = {
+        id: extensionId,
+        name: extensionId,
+        users: null,
+        rating: 0,
+        ratingCount: 0,
+        storeUrl: `https://chromewebstore.google.com/detail/${extensionId}`
+    };
+
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
+        try {
+            const page = await fetchExtensionPage(extensionId);
+
+            // Дополняем данные из предыдущих попыток (версии страницы разные)
+            if (page.name !== extensionId) stats.name = page.name;
+            if (page.users !== null) stats.users = page.users;
+            if (page.rating > 0) stats.rating = page.rating;
+            if (page.ratingCount > 0) stats.ratingCount = page.ratingCount;
+
+            if (stats.users !== null) return stats;
+        } catch (error) {
+            lastError = error.message;
+            console.error(`Attempt ${attempt} failed: ${extensionId}`, error.message);
+        }
+
+        if (attempt < MAX_FETCH_ATTEMPTS) await sleep(RETRY_DELAY_MS);
+    }
+
+    if (stats.users === null) {
+        stats.error = lastError || 'users count not found in page HTML';
+        console.error(`No users count: ${extensionId} (${stats.error})`);
+    }
+
+    return stats;
 }
 
 function formatChromeStatsMessage(stats) {
@@ -148,11 +184,15 @@ function formatChromeStatsMessage(stats) {
     message += '━━━━━━━━━━━━━━━━━\n\n';
 
     if (stats.length > 0) {
-        const totalUsers = stats.reduce((sum, s) => sum + (s.users || 0), 0);
-        
+        const known = stats.filter(s => typeof s.users === 'number');
+        const unknown = stats.length - known.length;
+        const totalUsers = known.reduce((sum, s) => sum + s.users, 0);
+
         message += `<b>📊 Summary</b>\n`;
         message += `├ Extensions: ${stats.length}\n`;
-        message += `└ Total users: ${formatNumber(totalUsers)}\n\n`;
+        message += `└ Total users: ${formatNumber(totalUsers)}`;
+        if (unknown > 0) message += ` <i>(no data for ${unknown})</i>`;
+        message += `\n\n`;
         
         message += `<b>📈 Extensions</b>\n`;
         
@@ -161,9 +201,13 @@ function formatChromeStatsMessage(stats) {
                 '★'.repeat(Math.round(stat.rating)) + '☆'.repeat(5 - Math.round(stat.rating)) : 
                 '';
             
+            const usersText = typeof stat.users === 'number'
+                ? `<b>${formatNumber(stat.users)}</b>`
+                : '<i>n/a</i>';
+
             message += `\n${index + 1}. <a href="${stat.storeUrl}">${stat.name}</a>\n`;
-            message += `├ 👥 Users: <b>${formatNumber(stat.users)}</b>\n`;
-            
+            message += `├ 👥 Users: ${usersText}\n`;
+
             if (stat.rating > 0) {
                 message += `├ ⭐ ${ratingStars}`;
                 if (stat.ratingCount > 0) {
