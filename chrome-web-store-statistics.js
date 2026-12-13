@@ -57,14 +57,30 @@ async function main(args) {
     }
 }
 
-// Chrome Web Store отдаёт одну из двух версий страницы: в одной есть блок
-// "N users", в другой его нет вообще (title и рейтинг есть в обеих).
-// Поэтому делаем несколько попыток, пока не получим количество пользователей.
+// Стор иногда отдаёт вместо страницы расширения пустую оболочку
+// (<title>Chrome Web Store</title>, ни названия, ни бейджа с пользователями),
+// поэтому делаем несколько попыток, пока не получим количество пользователей.
 const MAX_FETCH_ATTEMPTS = 4;
 const RETRY_DELAY_MS = 300;
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// "49", "1,234", "8.3K", "7M", "1.5B+" -> число
+function parseCount(text) {
+    const match = String(text).match(/([\d.,]+)\s*([KMB])?/i);
+    if (!match) return null;
+
+    let value = parseFloat(match[1].replace(/,/g, ''));
+    if (Number.isNaN(value)) return null;
+
+    const suffix = (match[2] || '').toUpperCase();
+    if (suffix === 'K') value *= 1e3;
+    else if (suffix === 'M') value *= 1e6;
+    else if (suffix === 'B') value *= 1e9;
+
+    return Math.round(value);
 }
 
 async function fetchExtensionPage(extensionId) {
@@ -109,10 +125,14 @@ async function fetchExtensionPage(extensionId) {
     }
 
     // Пользователи
-    const userMatch = html.match(/>(\d[\d,]*)\+?\s*users?</i) ||
-                     html.match(/(\d[\d,]*)\s*users?</i);
+    // Актуальная разметка: число и подпись лежат в разных <span>:
+    // <div class="x5MnV"><span class="MH16jb">49</span><span class="OPaHCf">users</span></div>
+    // Крупные значения стор сокращает: "8.3K", "7M".
+    const userMatch = html.match(/>([\d.,]+\s*[KMB]?\+?)\s*<\/span>\s*<span[^>]*>\s*users?\s*<\/span>/i) ||
+                      html.match(/>(\d[\d,]*)\+?\s*users?</i) ||
+                      html.match(/([\d.,]+\s*[KMB]?\+?)\s*users?\b/i);
     if (userMatch) {
-        page.users = parseInt(userMatch[1].replace(/,/g, ''));
+        page.users = parseCount(userMatch[1]);
     }
 
     // Рейтинг
@@ -122,9 +142,9 @@ async function fetchExtensionPage(extensionId) {
     }
 
     // Количество оценок
-    const countMatch = html.match(/(\d[\d,]*)\s*(?:ratings?|reviews?)/i);
+    const countMatch = html.match(/([\d.,]+\s*[KMB]?)\s*(?:ratings?|reviews?)\b/i);
     if (countMatch) {
-        page.ratingCount = parseInt(countMatch[1].replace(/,/g, ''));
+        page.ratingCount = parseCount(countMatch[1]);
     }
 
     return page;
